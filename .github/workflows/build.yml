@@ -1,0 +1,99 @@
+name: Build MewDroid Duo (menos memoria)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tex16:
+        description: "Texturas en 16 bits (RGBA4): menos memoria, algo menos de calidad"
+        type: boolean
+        default: true
+      small05:
+        description: "texture_scale_small 0.5: ahorra ~170 MB, texturas pequenas mas borrosas"
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Aplicar parche de memoria
+        env:
+          TEX16: ${{ inputs.tex16 && '1' || '0' }}
+          SMALL05: ${{ inputs.small05 && '1' || '0' }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+
+          tex16 = os.environ.get("TEX16", "1") == "1"
+          small = os.environ.get("SMALL05", "1") == "1"
+
+
+          def patch(path, subs):
+              s = open(path, encoding="utf-8").read()
+              for old, new in subs:
+                  n = s.count(old)
+                  if n != 1:
+                      sys.exit("ERROR: en %s esperaba 1 coincidencia de %r y encontre %d. "
+                               "El codigo de tu fork no coincide con la version 0.5.1." % (path, old, n))
+                  s = s.replace(old, new)
+              open(path, "w", encoding="utf-8").write(s)
+
+
+          if tex16:
+              helper = '''/* Patch memoria: las texturas DXT se guardan como RGBA4 (16 bits) en vez de RGBA8.
+           * W64_TEX16=0 vuelve a RGBA8. */
+          static int dxt_store_fmt(void)
+          {
+              static int v;
+              if (!v) {
+                  const char *e = getenv("W64_TEX16");
+                  v = (!e || atoi(e) != 0) ? 0x8056 : 0x8058;
+                  w64_log("[gl-es] DXT textures stored as %s", v == 0x8056 ? "RGBA4 (W64_TEX16)" : "RGBA8");
+              }
+              return v;
+          }
+          '''
+              patch("runtime/src/gl_es.c", [
+                  ("static int is_dxt(uint32_t f)", helper + "static int is_dxt(uint32_t f)"),
+                  ("p(tgt, lvl, 0x8058, w, h, 0, 0x1908, 0x1401, rgba);",
+                   "p(tgt, lvl, dxt_store_fmt(), w, h, 0, 0x1908, 0x1401, rgba);"),
+                  ("p(tgt, lvl, 0x8058, w, h, d, 0, 0x1908, 0x1401, rgba);",
+                   "p(tgt, lvl, dxt_store_fmt(), w, h, d, 0, 0x1908, 0x1401, rgba);"),
+                  ("p(AU(0), AI(1), 0x8058, AI(3), AI(4), AI(5));",
+                   "p(AU(0), AI(1), dxt_store_fmt(), AI(3), AI(4), AI(5));"),
+                  ("p(AU(0), AI(1), 0x8058, AI(3), AI(4));",
+                   "p(AU(0), AI(1), dxt_store_fmt(), AI(3), AI(4));"),
+                  ("if (is_dxt((uint32_t)*ifmt) && !has_s3tc()) { *ifmt = 0x8058;",
+                   "if (is_dxt((uint32_t)*ifmt) && !has_s3tc()) { *ifmt = dxt_store_fmt();"),
+              ])
+              print("OK: texturas DXT -> RGBA4")
+
+          if small:
+              patch("runtime/src/k32_file.c", [
+                  ('{ "antialias", "0" }, { NULL, NULL }',
+                   '{ "antialias", "0" }, { "texture_scale_small", "0.5" }, { NULL, NULL }'),
+              ])
+              print("OK: texture_scale_small 0.5")
+          PY
+          git diff --stat
+
+      - name: Liberar espacio en disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h /
+
+      - name: Construir la imagen de compilacion
+        run: docker build -t mewgenics-build docker/
+
+      - name: Compilar el APK
+        run: |
+          mkdir -p work out
+          docker run --rm -v "$PWD":/w -w /w -e JOBS=4 -e MEW_APP_ID=io.github.espi0207.mewdroidduo.mem mewgenics-build sh tools/build.sh --lazy
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MewDroid-Duo-mem-apk
+          path: out/*.apk
